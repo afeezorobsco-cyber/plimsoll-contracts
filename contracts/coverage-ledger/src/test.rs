@@ -5284,3 +5284,126 @@ fn an_unversioned_report_reads_as_version_zero() {
     let replaced = f.ledger.get_reports(&f.sac).get(0).unwrap();
     assert_eq!(replaced.protocol_version, PROTOCOL_VERSION);
 }
+
+// ---- reporter contribution -----------------------------------------------
+
+#[test]
+fn contribution_is_each_reporters_share_of_counting_reserves() {
+    let f = listed();
+    post(&f, &f.auditor, 75 * UNIT, T0 - 10);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(10_000)
+    );
+    post(&f, &f.transcriber, 25 * UNIT, T0 - 20);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(7_500)
+    );
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.transcriber),
+        Some(2_500)
+    );
+}
+
+#[test]
+fn contribution_rounds_down() {
+    let f = listed();
+    post(&f, &f.auditor, 1, T0 - 10);
+    post(&f, &f.transcriber, 2, T0 - 10);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(3_333)
+    );
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.transcriber),
+        Some(6_666)
+    );
+}
+
+#[test]
+fn contribution_is_none_when_no_share_is_defined() {
+    let f = listed();
+    let stranger = Address::generate(&f.env);
+    let share = |who: &Address| f.ledger.reporter_contribution_bps(&f.sac, who);
+    assert_eq!(share(&f.auditor), None);
+    // A zero figure is a real statement, but a share of zero is not.
+    post(&f, &f.auditor, 0, T0 - 10);
+    assert_eq!(share(&f.auditor), None);
+    post(&f, &f.transcriber, i128::MAX, T0 - 10);
+    assert_eq!(share(&f.auditor), Some(0));
+    assert_eq!(share(&f.transcriber), Some(10_000));
+    assert_eq!(share(&stranger), None);
+    // The total no longer fits in `i128`.
+    post(&f, &f.auditor, 1, T0 - 5);
+    assert_eq!(share(&f.transcriber), None);
+}
+
+#[test]
+fn contribution_ignores_revoked_reporters() {
+    let f = listed();
+    post(&f, &f.auditor, 50 * UNIT, T0 - 10);
+    post(&f, &f.transcriber, 50 * UNIT, T0 - 10);
+    f.registry.revoke(&f.transcriber);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.auditor),
+        Some(10_000)
+    );
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.transcriber),
+        None
+    );
+}
+
+#[test]
+fn contribution_counts_an_issuer_who_is_also_an_auditor_once() {
+    let f = listed();
+    // The issuer always posts at `IssuerSigned`, so write the second, older
+    // entry directly, as a legacy report at the auditor tier.
+    f.registry
+        .set_reporter(&f.issuer, &Role::Auditor, &String::from_str(&f.env, "Issuer"));
+    let older = legacy_report(&f, &f.issuer, Tier::AuditorSigned, 900 * UNIT, T0 - 50);
+    write_legacy(&f, &older);
+    post(&f, &f.issuer, 50 * UNIT, T0 - 10);
+    post(&f, &f.transcriber, 50 * UNIT, T0 - 10);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&f.sac, &f.issuer),
+        Some(5_000)
+    );
+}
+
+#[test]
+fn contribution_follows_an_alias() {
+    let f = listed();
+    post(&f, &f.auditor, 50 * UNIT, T0 - 10);
+    let old = f
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&f.env))
+        .address();
+    f.ledger.list_asset(&old);
+    f.ledger.alias_asset(&old, &f.sac);
+    assert_eq!(
+        f.ledger.reporter_contribution_bps(&old, &f.auditor),
+        Some(10_000)
+    );
+}
+
+#[test]
+fn contribution_ignores_disputed_figures() {
+    let f = listed();
+    let watcher = Address::generate(&f.env);
+    f.registry.set_reporter(
+        &watcher,
+        &Role::Watcher,
+        &String::from_str(&f.env, "watcher"),
+    );
+    post(&f, &f.auditor, 50 * UNIT, T0 - 10);
+    post(&f, &f.transcriber, 50 * UNIT, T0 - 20);
+    f.ledger.dispute_report(&watcher, &f.sac, &(T0 - 20));
+    let share = |who: &Address| f.ledger.reporter_contribution_bps(&f.sac, who);
+    assert_eq!(share(&f.auditor), Some(10_000));
+    assert_eq!(share(&f.transcriber), None);
+
+    f.ledger.resolve_dispute(&f.sac, &(T0 - 20));
+    assert_eq!(share(&f.transcriber), Some(5_000));
+}

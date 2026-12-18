@@ -1763,6 +1763,46 @@ impl CoverageLedger {
         out
     }
 
+    /// `reporter`'s share, in basis points, of the reserves all reporters of
+    /// `sac` currently vouch for: `floor(own * 10_000 / total)`.
+    ///
+    /// Each reporter is counted once, with the freshest of their counting
+    /// figures (latest `as_of`, ties to the stronger tier). A disputed figure
+    /// does not count, as in `coverage`. Supply is not
+    /// consulted: it divides every reporter's coverage alike, so it cancels
+    /// out of the share. Shares are rounded down and may sum to just under
+    /// `10_000`. A registered alias is followed, at most one hop, like
+    /// `coverage`.
+    ///
+    /// `None` when `reporter` has no counting figure, or when the total is
+    /// zero or does not fit in `i128`, so that no share is defined.
+    pub fn reporter_contribution_bps(env: Env, sac: Address, reporter: Address) -> Option<u32> {
+        let resolved = read_persistent::<Address>(&env, &DataKey::Alias(sac.clone()))
+            .unwrap_or_else(|| sac.clone());
+        let mut latest: Map<Address, ReserveReport> = Map::new(&env);
+        for report in Self::get_reports(env.clone(), resolved.clone()).iter() {
+            if is_disputed(&env, &resolved, &report) {
+                continue;
+            }
+            // Reports arrive strongest tier first, so a tie keeps the stronger.
+            let newer = latest
+                .get(report.reporter.clone())
+                .is_none_or(|seen| report.as_of > seen.as_of);
+            if newer {
+                latest.set(report.reporter.clone(), report);
+            }
+        }
+        let own = latest.get(reporter)?.amount;
+        let mut total = 0i128;
+        for report in latest.values().iter() {
+            total = total.checked_add(report.amount)?;
+        }
+        if total == 0 {
+            return None;
+        }
+        Some(coverage_bps(own, total))
+    }
+
     /// When `reporter` most recently posted a reserve figure for `asset`: the
     /// ledger timestamp of that post (`posted_at`), not the figure's `as_of`.
     ///

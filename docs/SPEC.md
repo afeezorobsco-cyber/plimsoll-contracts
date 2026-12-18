@@ -569,6 +569,7 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | `last_updated(asset: Address)` | — | `Option<u64>` (the ledger timestamp of the asset's most recent reserve post; `None` when unlisted or never reported) | — | — |
 | `get_all_latest_reports(cursor: Option<u32>, limit: u32)` | — | `Vec<ReserveReport>` (one figure per (asset, reporter) pair, up to `MAX_PAIRS_PER_CALL = 50`) | — | — |
 | `historical_coverage_bps(asset: Address, max_age: u32, as_of_ledger: u32)` | — | `Option<u128>` (coverage as the figures posted by `as_of_ledger` gave it; `None` outside the `max_age`-ledger window) | — | — |
+| `reporter_contribution_bps(sac: Address, reporter: Address)` | — | `Option<u32>` (the reporter's share of all counting reserves, in basis points) | — | — |
 | `reporter_last_post(reporter: Address, asset: Address)` | — | `Option<u64>` (the ledger timestamp of that reporter's most recent post for the asset) | — | — |
 | `asset_reporter_pairs(cursor: Option<u32>, limit: u32)` | — | `Vec<(Address, Address)>` (up to `MAX_PAIRS_PER_CALL = 50` (asset, reporter) pairs) | — | — |
 | `coverage(sac, min_tier: Tier)` | — | `Option<Coverage>` | — | — |
@@ -644,6 +645,14 @@ Rules:
   `FutureTimestamp`, `StaleReport`, `ImplausibleAmount`) are not covered,
   so `Ok(())` means the reporter may post to the asset, not that any given
   figure will be accepted.
+- `reporter_contribution_bps` is `floor(own * 10_000 / total)`, where `total`
+  sums one figure per reporter: the freshest of their counting, undisputed
+  figures, ties to the stronger tier. Supply divides every reporter's coverage
+  alike, so it cancels out and is not read. It measures concentration among
+  reporters; `coverage` still judges the asset by one report, not by this sum.
+  There is no freshness bound. A registered alias is followed, at most one
+  hop. `None` when the reporter has no such figure, or when `total` is zero or
+  overflows `i128`. Rounding down means shares can sum to just under `10_000`.
 - `retract_reserve` resolves the reporter's tier exactly as `post_reserve`
   does, then removes only that reporter's stored report at that tier. If no
   such report exists, it fails with `NoReportToRetract`. Retraction frees the
@@ -1231,6 +1240,7 @@ errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
 | Maintainer caps how many reporters an asset may hold | `reporter-registry.set_max_reporters` |
 | Maintainer removes a bad actor | `reporter-registry.revoke` (their reports stop counting at once) |
 | Dashboard shows ratio and freshness | `coverage-ledger.coverage`, `get_supply`, `get_reports` |
+| Dashboard shows how concentrated an asset's reporting is | `coverage-ledger.reporter_contribution_bps` |
 | Lending pool refuses an under-backed asset | `coverage-ledger.is_covered` (see `covered-vault`) |
 | Front end shows whether the vault is taking deposits | `covered-vault.can_deposit` |
 | Keeper restates reserves after the vault reports a coverage drop | `covered-vault.deposit` (emits `coverage_dropped`) |
