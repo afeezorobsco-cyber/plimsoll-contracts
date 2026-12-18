@@ -151,6 +151,7 @@ All three contracts use the same TTL policy, defined in `plimsoll-types`:
 | `Reporter(Address)` (persistent) | `set_reporter` / `confirm_registration` (write), `get_reporter` / `role_of` (read) |
 | `PendingReporter(Address)` (persistent) | `register_reporter` (write), `get_pending_reporter` (read), `confirm_registration` / `cleanup_expired_registration` / `revoke` (remove) |
 | `Metadata(Address)` (persistent) | `update_reporter_metadata` (write), `get_reporter_metadata` (read) |
+| `MetadataHash(Address)` (persistent) | `set_reporter_metadata_hash` (write), `get_reporter_metadata_hash` / `verify_reporter_metadata` (read) |
 | `DisplayName(Address)` (persistent) | `set_reporter_name` (write), `get_reporter_name` (read) |
 | `Stake(Address)` (persistent) | `top_up_stake`, `reduce_stake` (write), `stake_of` (read) |
 
@@ -247,6 +248,7 @@ Decides who may speak. Holds no money.
 
 | `PendingReporter(Address)` | persistent, TTL extended on write and read | `PendingReporter` |
 | `Metadata(Address)` | persistent, TTL extended on write and read | `ReporterMetadata` |
+| `MetadataHash(Address)` | persistent, TTL extended on write and read | `BytesN<32>`: SHA-256 of the metadata document the reporter pins on IPFS |
 | `Dispute(BytesN<32>)` | persistent, TTL extended on write and read | `DisputeRecord` |
 | `DisplayName(Address)` | persistent, TTL extended on write and read | `Symbol` |
 | `Stake(Address)` | persistent, TTL extended on write and read | `i128` |
@@ -277,6 +279,9 @@ Decides who may speak. Holds no money.
 | `stake_of(reporter: Address)` | — | `i128` | — | — |
 | `update_reporter_metadata(reporter: Address, name: Option<Symbol>, website_uri: Option<String>, contact_hash: Option<Bytes>)` | reporter | `()` | `ReporterNotFound`, `InvalidMetadata` (URI empty or > 256 bytes; contact hash > 64 bytes) | `reporter_metadata_updated {reporter} name, website_uri, contact_hash` |
 | `get_reporter_metadata(reporter: Address)` | — | `Option<ReporterMetadata>` | — | — |
+| `set_reporter_metadata_hash(reporter: Address, metadata_hash: Option<BytesN<32>>)` | reporter | `()` | `ReporterNotFound` | `reporter_metadata_hash_set {reporter} metadata_hash` |
+| `get_reporter_metadata_hash(reporter: Address)` | — | `Option<BytesN<32>>` | — | — |
+| `verify_reporter_metadata(reporter: Address, metadata: Bytes)` | — | `bool` | — | — |
 | `set_reporter_name(reporter: Address, name: Symbol)` | reporter | `()` | `ReporterNotFound` | — |
 | `get_reporter_name(reporter: Address)` | — | `Option<Symbol>` | — | — |
 | `role_of(reporter: Address)` | — | `Option<Role>` | — | — |
@@ -406,6 +411,21 @@ removes both entries (and clears any tracked `Stake(Address)` entry, emitting
 `stake_changed` to `0` when the previous stake was positive). `update_reporter_metadata` replaces the whole metadata
 record: a `None` field clears that field, and the reporter must be registered.
 `set_reporter` does not touch metadata or stake.
+
+A reporter may pin a longer metadata document on IPFS and commit to it with
+`set_reporter_metadata_hash`; `None` clears the commitment, and `revoke`
+removes it. `verify_reporter_metadata` returns whether
+`sha256(metadata)` equals the commitment, and `false` when there is none.
+Contracts cannot fetch from IPFS, so the caller fetches the document and passes
+its exact bytes; a document too large for a transaction can be checked
+off-chain against `get_reporter_metadata_hash`. A match proves the bytes are
+what the reporter committed to, not that the claims are true or that the
+document is still pinned.
+
+The commitment is the digest of the document, not a CID. The two correspond
+only for a document stored as a single raw block (CIDv1, `raw` codec,
+sha2-256), where the CID's multihash digest is this hash. A CIDv0 (`Qm...`), or
+a document split into chunks, hashes a DAG node instead and will not match.
 
 A reporter's on-chain display name is optional and lives under its own
 `DisplayName(Address)` key, so entries stored before it existed are
@@ -1234,6 +1254,7 @@ errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
 | Volunteer copies a figure from a PDF report | `coverage-ledger.post_reserve` (transcriber) |
 | Front end checks a reporter may post before asking them to sign | `coverage-ledger.can_post_report` |
 | Reporter sets a human-readable name shown by the dashboard | `reporter-registry.set_reporter_name`, `get_reporter_name` |
+| Reporter commits to metadata pinned on IPFS; a reader checks a fetched copy | `reporter-registry.set_reporter_metadata_hash`, `verify_reporter_metadata` |
 | Maintainer onboards an auditor / transcriber / poster | `reporter-registry.set_reporter` |
 | Supply poster self-registers | `reporter-registry.register_reporter` (minimum XLM balance required) |
 | Maintainer onboards several reporters at once | `reporter-registry.batch_register` |
