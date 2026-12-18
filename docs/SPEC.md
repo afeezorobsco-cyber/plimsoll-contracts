@@ -942,6 +942,132 @@ proposing and executing the previous hash through the same time lock; entries
 that were already migrated would then be invisible to the old code, so a
 rollback should be followed by each reporter posting again.
 
+## Addendum: dispute resolution lifecycle
+
+This addendum is normative for how a reserve report is disputed, what a dispute
+does to coverage, and how it ends. There are **two independent mechanisms**.
+They share the function name `dispute_report` and the event name
+`report_disputed`, but not state: neither contract reads the other's disputes.
+
+| | coverage-ledger | reporter-registry |
+| --- | --- | --- |
+| Identifies a report by | `(sac, as_of)` | `report_id: BytesN<32>`, opaque to the contract |
+| Who may dispute | an address with `Role::Watcher` | any address that authorises the call |
+| Disputes needed | one | `dispute_quorum()` distinct addresses (default `1`) |
+| Effect on coverage | the report stops counting at once | none |
+| Ends by | admin `resolve_dispute` | quorum, or the holding period running out |
+
+Only the coverage-ledger mechanism changes what `coverage` and `is_covered`
+answer. The registry's is a record for readers to act on.
+
+### Ledger disputes: states
+
+```text
+              dispute_report (watcher)
+  Undisputed ---------------------------> Held
+      ^                                    |
+      |                                    | sequence > hold_until_ledger
+      |                                    v
+      +------------------------------- Delisted
+            resolve_dispute (admin), from Held or Delisted
+```
+
+| State | Stored `Dispute(sac, as_of)` | Report counts |
+| --- | --- | --- |
+| Undisputed | absent | yes, if its reporter is entitled to its tier |
+| Held | present, `sequence <= hold_until_ledger` | no |
+| Delisted | present, `sequence > hold_until_ledger` | no |
+
+Held and Delisted differ only in what a reader should conclude: the admin is
+still expected to act, or the window to do so has passed. The contract
+stores no state field and emits no event when the hold runs out; readers
+compare `hold_until_ledger` from `get_dispute_status` with the current ledger.
+**Expiry of the hold never restores a report.**
+
+### Ledger disputes: transitions
+
+**Open.** `dispute_report(watcher, sac, as_of)`
+
+1. `watcher` authorises the call.
+2. `sac` must be listed (`AssetNotListed`).
+3. `watcher` must hold `Role::Watcher` in the registry (`NotAWatcher`).
+4. `(sac, as_of)` must have no dispute (`AlreadyDisputed`).
+5. The ledger stores `DisputeRecord { disputer, hold_until_ledger }`, where
+   `hold_until_ledger = sequence + get_dispute_hold()`, saturating, and emits
+   `report_disputed {sac, as_of} disputer, hold_until_ledger`.
+
+**Resolve.** `resolve_dispute(sac, as_of)`
+
+1. The admin authorises the call.
+2. A dispute must exist (`DisputeNotFound`).
+3. The ledger deletes the record and emits `dispute_resolved {sac, as_of}`. The
+   report counts again from that ledger on, if its reporter is still entitled
+   to its tier.
+
+Resolving therefore always means "the dispute is dismissed". To uphold one, the
+admin leaves the record in place, and may also `revoke` the reporter.
+
+**Configure.** `set_dispute_hold(n)` is admin-only and sets the hold in ledgers
+(default `DAY_IN_LEDGERS`). It applies to disputes opened afterwards; an open
+dispute keeps its `hold_until_ledger`. With `n = 0` a dispute is Delisted from
+the next ledger.
+
+### Ledger disputes: rules
+
+- **Effect on coverage.** A disputed report is skipped wherever the ledger
+  picks the report that counts, so `coverage` and `is_covered` fall back to
+  the next freshest counting report, or answer as if there were none.
+  `get_reports` and `get_all_reports` still list it; readers that need to
+  exclude it check `get_dispute_status`.
+- **The key has no reporter or tier.** A dispute on `(sac, as_of)` covers every
+  report for that asset with that `as_of`, whoever posted it.
+- **The report need not exist.** `dispute_report` does not look for a report at
+  `as_of`, so a dispute can precede the report it stops.
+- **A new report is not disputed.** The reporter can post a corrected figure
+  with a later `as_of`, which counts immediately. The old dispute stays with
+  the old `as_of`.
+- **Retraction** removes the report and leaves the dispute record.
+- **The disputer is fixed.** Revoking the watcher does not withdraw a dispute,
+  and a watcher cannot withdraw their own; only the admin ends one.
+- **Pause** does not block either transition.
+
+### Registry disputes
+
+`dispute_report(watcher, report_id)` records `watcher` against `report_id`. The
+first dispute creates `DisputeRecord { report_id, watchers, opened_at, status:
+Held }`. The holding period is `DISPUTE_HOLDING_PERIOD_SECS = 86_400` seconds
+from `opened_at`, inclusive, and is not configurable.
+
+| From | Call | To |
+| --- | --- | --- |
+| no record | first dispute, quorum above `1` | `Held` |
+| no record | first dispute, quorum `1` | `Rejected` |
+| `Held` | distinct address, count below quorum | `Held` |
+| `Held` | distinct address, count reaches quorum | `Rejected` |
+| `Held` | address already recorded | refused, `DuplicateDispute` |
+| `Held` | after the holding period | refused, `HoldingPeriodElapsed` |
+| `Rejected` | any | refused, `DisputeAlreadyRejected` |
+
+Every accepted dispute emits `report_disputed {report_id} watcher,
+dispute_count`; the one that reaches quorum then emits `report_rejected
+{report_id} dispute_count`. `Rejected` is terminal. A record still `Held` when
+the period ends stays `Held` permanently: that `report_id` can be neither
+rejected nor disputed afresh. The quorum is read at each dispute, so
+`set_dispute_quorum` affects open records at their next dispute and never
+changes a status by itself.
+
+The contract does not check `Role::Watcher` here, nor that `report_id` names a
+real report. Readers should weigh `watchers` accordingly.
+
+### What disputes do not do
+
+- They do not move or slash stake, and do not change a reporter's role.
+- They do not change the reputation score. The ledger reports `+1` for an
+  accepted post and `-1` for a retraction, and nothing for a dispute.
+- They do not cover supply figures; see
+  [Out of scope](#out-of-scope-for-v01).
+
+
 ## covered-vault (reference consumer)
 
 A deposit vault for one asset that refuses deposits while the asset is not
