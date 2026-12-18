@@ -45,6 +45,8 @@ use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
     Address, Bytes, BytesN, ContractExecutable, Env, Executable, String, Vec,
 };
+use plimsoll_types::PROTOCOL_VERSION;
+use soroban_sdk::{Map, TryFromVal, Val};
 
 const MAX_URI_LEN: u32 = 256;
 /// Longest SAC name: 12-char code + ':' + 56-char G-address.
@@ -96,7 +98,7 @@ pub struct DisputeRecord {
 }
 
 /// Contract version. Increment on every behavioural change.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 // Contract metadata for `stellar contract info meta`
 contractmeta!(key = "description", val = "Plimsoll Coverage Ledger");
@@ -129,7 +131,7 @@ pub struct DisputeRecord {
 }
 
 /// Contract version. Increment on every behavioural change.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 // Contract metadata for `stellar contract info meta`
 contractmeta!(key = "description", val = "Plimsoll Coverage Ledger");
@@ -447,6 +449,29 @@ fn read_persistent<V: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>(
     value
 }
 
+/// Decode a stored report. A report stored before `protocol_version` existed
+/// has no such key, and the derived decoder traps on a missing field, so the
+/// key is filled in with `0` first.
+fn decode_report(env: &Env, mut stored: Map<Symbol, Val>) -> ReserveReport {
+    let version = Symbol::new(env, "protocol_version");
+    if !stored.contains_key(version.clone()) {
+        stored.set(version, 0u32.into());
+    }
+    ReserveReport::try_from_val(env, &stored.to_val())
+        .unwrap_or_else(|_| unreachable!("only reports are stored under report keys"))
+}
+
+/// [`read_persistent`] for a report key. Every report read goes through here,
+/// so that reports of any age decode.
+fn read_report(env: &Env, key: &DataKey) -> Option<ReserveReport> {
+    read_persistent(env, key).map(|stored| decode_report(env, stored))
+}
+
+/// [`read_or_peek`] for a report key.
+fn read_or_peek_report(env: &Env, key: &DataKey, peek_only: bool) -> Option<ReserveReport> {
+    read_or_peek(env, key, peek_only).map(|stored| decode_report(env, stored))
+}
+
 fn write_persistent<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(
     env: &Env,
     key: &DataKey,
@@ -541,7 +566,7 @@ fn gather_reports_at(
 ) -> Vec<ReserveReport> {
     let mut out = Vec::new(env);
     let legacy_key = DataKey::Report(sac.clone(), tier);
-    if let Some(legacy) = read_or_peek::<ReserveReport>(env, &legacy_key, peek_only) {
+    if let Some(legacy) = read_or_peek_report(env, &legacy_key, peek_only) {
         out.push_back(legacy);
     }
     // Read the index directly rather than through `reporters`, which always
@@ -551,7 +576,7 @@ fn gather_reports_at(
     let index = stored.unwrap_or_else(|| Vec::new(env));
     for reporter in index.iter() {
         let report_key = DataKey::ReportBy(sac.clone(), tier, reporter);
-        if let Some(report) = read_or_peek::<ReserveReport>(env, &report_key, peek_only) {
+        if let Some(report) = read_or_peek_report(env, &report_key, peek_only) {
             out.push_back(report);
         }
     }
@@ -587,11 +612,7 @@ fn gather_reports_at_ledger(
 /// report is ever read twice.
 fn migrate_legacy(env: &Env, sac: &Address, tier: Tier) {
     let legacy_key = DataKey::Report(sac.clone(), tier);
-    if let Some(legacy) = env
-        .storage()
-        .persistent()
-        .get::<_, ReserveReport>(&legacy_key)
-    {
+    if let Some(legacy) = read_report(env, &legacy_key) {
         let reporter = legacy.reporter.clone();
         write_persistent(
             env,
@@ -834,7 +855,7 @@ fn asset_reporters(env: &Env, sac: &Address) -> Vec<Address> {
             }
         }
         let legacy_key = DataKey::Report(sac.clone(), tier);
-        if let Some(legacy) = read_persistent::<ReserveReport>(env, &legacy_key) {
+        if let Some(legacy) = read_report(env, &legacy_key) {
             if !out.contains(&legacy.reporter) {
                 out.push_back(legacy.reporter);
             }
@@ -895,7 +916,7 @@ fn asset_reporters(env: &Env, sac: &Address) -> Vec<Address> {
             }
         }
         let legacy_key = DataKey::Report(sac.clone(), tier);
-        if let Some(legacy) = read_persistent::<ReserveReport>(env, &legacy_key) {
+        if let Some(legacy) = read_report(env, &legacy_key) {
             if !out.contains(&legacy.reporter) {
                 out.push_back(legacy.reporter);
             }
@@ -931,11 +952,7 @@ fn reclaim_slots(
     let mut kept = Vec::new(env);
     for reporter in index.iter() {
         let key = DataKey::ReportBy(sac.clone(), tier, reporter.clone());
-        let keep = env
-            .storage()
-            .persistent()
-            .get::<_, ReserveReport>(&key)
-            .is_some_and(|report| counts(env, registry, sac, &report));
+        let keep = read_report(env, &key).is_some_and(|report| counts(env, registry, sac, &report));
         let keep =
             env.storage().persistent().has(&key) && counts_for_tier(registry, tier, &reporter);
         if keep {
@@ -1046,9 +1063,9 @@ fn pair_page(env: &Env, start: u32, page: u32) -> Vec<(Address, Address)> {
         }
     }
 
-    let legacy = read_persistent::<ReserveReport>(env, &DataKey::Report(sac.clone(), tier));
+    let legacy = read_report(env, &DataKey::Report(sac.clone(), tier));
     let report_key = DataKey::ReportBy(sac.clone(), tier, reporter.clone());
-    if let Some(previous) = read_persistent::<ReserveReport>(env, &report_key) {
+    if let Some(previous) = read_report(env, &report_key) {
         if as_of <= previous.as_of {
             return Err(LedgerError::StaleReport);
         }
@@ -1068,7 +1085,7 @@ fn pair_page(env: &Env, start: u32, page: u32) -> Vec<(Address, Address)> {
         for indexed_reporter in index.iter() {
             let report = match legacy.as_ref() {
                 Some(previous) if previous.reporter == indexed_reporter => Some(previous.clone()),
-                _ => read_persistent::<ReserveReport>(
+                _ => read_report(
                     env,
                     &DataKey::ReportBy(sac.clone(), tier, indexed_reporter.clone()),
                 ),
@@ -1490,6 +1507,7 @@ impl CoverageLedger {
             reporter: reporter.clone(),
             doc_hash: doc_hash.clone(),
             doc_uri: doc_uri.clone(),
+            protocol_version: PROTOCOL_VERSION,
         };
         write_persistent(&env, &key, &report);
         push_recent_report(
@@ -1611,7 +1629,7 @@ impl CoverageLedger {
 
         migrate_legacy(&env, &sac, tier);
         let report_key = DataKey::ReportBy(sac.clone(), tier, reporter.clone());
-        let report = match read_persistent::<ReserveReport>(&env, &report_key) {
+        let report = match read_report(&env, &report_key) {
             Some(report) if report.reporter == reporter => report,
             _ => panic_with_error!(&env, LedgerError::NoReportToRetract),
         };
@@ -1763,13 +1781,13 @@ impl CoverageLedger {
         };
         for tier in Tier::ALL_DESC {
             if let Some(legacy) =
-                read_persistent::<ReserveReport>(&env, &DataKey::Report(asset.clone(), tier))
+                read_report(&env, &DataKey::Report(asset.clone(), tier))
             {
                 if legacy.reporter == reporter {
                     note(legacy.posted_at);
                 }
             }
-            if let Some(report) = read_persistent::<ReserveReport>(
+            if let Some(report) = read_report(
                 &env,
                 &DataKey::ReportBy(asset.clone(), tier, reporter.clone()),
             ) {

@@ -52,12 +52,19 @@ it exists to show the integration in about 100 lines.
 | `AssetRecord` | struct | `sac: Address`, `code: String`, `issuer: Address`, `listed_at: u64` |
 | `AssetRecord` | struct | `sac: Address`, `code: String`, `issuer: Address`, `listed_at: u64`, `display_name: Option<Symbol>` |
 | `SupplySnapshot` | struct | `amount: i128`, `ledger: u32`, `timestamp: u64`, `breakdown_hash: BytesN<32>`, `poster: Address` |
-| `ReserveReport` | struct | `amount: i128`, `as_of: u64`, `posted_at: u64`, `tier: Tier`, `reporter: Address`, `doc_hash: BytesN<32>`, `doc_uri: String` |
+| `ReserveReport` | struct | `amount: i128`, `as_of: u64`, `posted_at: u64`, `tier: Tier`, `reporter: Address`, `doc_hash: BytesN<32>`, `doc_uri: String`, `protocol_version: u32` |
 | `Coverage` | struct | `bps: u32`, `supply: i128`, `reserves: i128`, `tier: Tier`, `supply_ledger: u32`, `supply_timestamp: u64`, `report_as_of: u64` |
 | `PendingUpgrade` | struct | `wasm_hash: BytesN<32>`, `executable_at_ledger: u32` |
 | `CoveredInfo` | struct | `bps: u32` |
 | `StaleInfo` | struct | `last_bps: u32`, `age_ledgers: u32` |
 | `CoverageStatus` | enum | `Covered(CoveredInfo)`, `Stale(StaleInfo)`, `Uncovered`, `Paused` |
+
+`ReserveReport.protocol_version` is `PROTOCOL_VERSION` (currently `1`) at the
+moment the report was stored. It is raised when the rules a report is accepted
+under, or the meaning of its fields, change, so it is independent of a
+contract's `version()`. `0` means the report was stored before the field
+existed. The contract sets it; a reporter cannot choose it. It is not in
+`reserve_posted`, whose layout is unchanged.
 
 Amounts are in the asset's smallest unit (Stellar classic assets: 7 decimals,
 so `1_0000000` is one unit). No floats anywhere. Coverage is basis points:
@@ -933,6 +940,15 @@ No migration call is needed. The new code migrates lazily:
   first entry of `Reporters(sac, tier)`, and removes the legacy key, before
   applying the staleness and cap rules. A legacy key therefore exists only
   while its tier's index is empty, so nothing is ever counted twice.
+
+- **`protocol_version`.** Reports stored before the field existed, in either
+  layout, have no such key. Every read fills it in as `0`. A migrated entry is
+  rewritten with that explicit `0`; only a new post gets the current version.
+
+Views that return a `ReserveReport` now include `protocol_version`, so clients
+that decode the struct strictly need regenerated bindings. Code from before the
+field existed cannot decode a report that carries it: after a rollback, reads
+of an asset with such a report fail until the new code is restored.
 
 Contract ids, the coverage and query function signatures, and the existing
 event layouts are unchanged, so the indexer, the dashboard and the vaults need
