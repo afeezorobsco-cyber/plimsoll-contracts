@@ -4906,8 +4906,11 @@ fn contribution_counts_an_issuer_who_is_also_an_auditor_once() {
     let f = listed();
     // The issuer always posts at `IssuerSigned`, so write the second, older
     // entry directly, as a legacy report at the auditor tier.
-    f.registry
-        .set_reporter(&f.issuer, &Role::Auditor, &String::from_str(&f.env, "Issuer"));
+    f.registry.set_reporter(
+        &f.issuer,
+        &Role::Auditor,
+        &String::from_str(&f.env, "Issuer"),
+    );
     let older = legacy_report(&f, &f.issuer, Tier::AuditorSigned, 900 * UNIT, T0 - 50);
     write_legacy(&f, &older);
     post(&f, &f.issuer, 50 * UNIT, T0 - 10);

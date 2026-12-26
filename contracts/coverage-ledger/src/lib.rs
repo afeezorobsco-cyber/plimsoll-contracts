@@ -3,6 +3,7 @@
 //! contract that asks.
 #![no_std]
 
+use plimsoll_types::PROTOCOL_VERSION;
 use plimsoll_types::{
     attestation::encode_coverage_attestation, coverage_bps, coverage_bps as compute_bps,
     AssetRecord, Coverage, CoverageStatus, CoveredInfo, PendingUpgrade, RegistryClient,
@@ -15,7 +16,6 @@ use soroban_sdk::{
     panic_with_error, token, Address, Bytes, BytesN, ContractExecutable, Env, Executable, String,
     Symbol, Vec,
 };
-use plimsoll_types::PROTOCOL_VERSION;
 use soroban_sdk::{Map, TryFromVal, Val};
 
 const MAX_URI_LEN: u32 = 256;
@@ -1597,9 +1597,7 @@ impl CoverageLedger {
             }
         };
         for tier in Tier::ALL_DESC {
-            if let Some(legacy) =
-                read_report(&env, &DataKey::Report(asset.clone(), tier))
-            {
+            if let Some(legacy) = read_report(&env, &DataKey::Report(asset.clone(), tier)) {
                 if legacy.reporter == reporter {
                     note(legacy.posted_at);
                 }
