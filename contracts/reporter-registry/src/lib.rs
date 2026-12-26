@@ -16,6 +16,13 @@ use soroban_sdk::{
 const MAX_NAME_LEN: u32 = 64;
 /// Maximum number of reporters returned in a single `reporters` call.
 const MAX_REPORTERS_PAGE_LIMIT: u32 = 100;
+const MAX_WEBSITE_URI_LEN: u32 = 256;
+const MAX_CONTACT_HASH_LEN: u32 = 64;
+/// Holding period (in seconds) within which distinct watcher disputes accrue
+/// toward `dispute_quorum` (24 hours).
+pub const DISPUTE_HOLDING_PERIOD_SECS: u64 = 86_400;
+/// Most category tags a reporter may self-assign at once.
+const MAX_TAGS: u32 = 5;
 
 /// Contract version. Increment on every behavioural change.
 const VERSION: u32 = 2;
@@ -27,14 +34,6 @@ contractmeta!(
     val = "https://github.com/plimsoll-protocol/plimsoll-contracts"
 );
 
-const MAX_WEBSITE_URI_LEN: u32 = 256;
-const MAX_CONTACT_HASH_LEN: u32 = 64;
-/// Holding period (in seconds) within which distinct watcher disputes accrue
-/// toward `dispute_quorum` (24 hours).
-pub const DISPUTE_HOLDING_PERIOD_SECS: u64 = 86_400;
-/// Most category tags a reporter may self-assign at once.
-const MAX_TAGS: u32 = 5;
-
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
@@ -42,11 +41,8 @@ enum DataKey {
     StakeAsset,
     MinStakeStroops,
     Reporter(Address),
-    /// Every registered reporter, in the order they were first indexed.
-    ReporterIndex,
     /// Unix-timestamp at which the reporter's registration expires.
     Expiry(Address),
-    PendingReporter(Address),
     DisplayName(Address),
     Metadata(Address),
     /// SHA-256 of the metadata document a reporter pins on IPFS.
@@ -58,18 +54,19 @@ enum DataKey {
     MaxReporters,
     DisputeQuorum,
     Dispute(BytesN<32>),
+    PendingReporter(Address),
     /// A reporter's self-assigned category tags.
     Tags(Address),
     /// Reverse index: reporters currently holding a given category tag.
     Category(Symbol),
     /// The coverage-ledger contract trusted to report post/retract outcomes
-    /// for reputation scoring. Kept separate from `Admin` since it names a
-    /// contract, not an account, and may be rotated independently.
+    /// for reputation scoring.
     Ledger,
-    /// A reporter's reputation score. Kept in its own key, like `Stake`,
-    /// rather than added to `ReporterInfo`: changing that struct's field
-    /// list would change the encoding of every existing reporter entry.
+    /// A reporter's reputation score.
     Score(Address),
+    /// Every reporter ever registered and not since revoked, in registration
+    /// order. Append-only, so stored keys keep their discriminants.
+    Reporters,
 }
 
 #[contracttype]
@@ -97,21 +94,20 @@ pub enum RegistryError {
     InvalidName = 2,
     UpgradeNotProposed = 3,
     UpgradeDelayNotElapsed = 4,
-    InvalidMetadata = 5,
+    InsufficientStake = 5,
     InvalidStakeAmount = 6,
-    InsufficientStake = 7,
-    ReporterAlreadyRegistered = 8,
-    InvalidQuorum = 9,
-    DuplicateDispute = 10,
-    DisputeAlreadyRejected = 11,
-    HoldingPeriodElapsed = 12,
-    InvalidConfirmWindow = 13,
-    PendingRegistrationNotFound = 14,
-    RegistrationExpired = 15,
-    InvalidMaxReporters = 16,
-    EmptyBatch = 17,
-    TooManyTags = 18,
-    UntrustedLedger = 19,
+    InvalidMetadata = 7,
+    InvalidMaxReporters = 8,
+    EmptyBatch = 9,
+    InvalidQuorum = 10,
+    DuplicateDispute = 11,
+    DisputeAlreadyRejected = 12,
+    HoldingPeriodElapsed = 13,
+    InvalidConfirmWindow = 14,
+    PendingRegistrationNotFound = 15,
+    RegistrationExpired = 16,
+    TooManyTags = 17,
+    UntrustedLedger = 18,
 }
 
 #[contractevent]
@@ -317,23 +313,23 @@ fn pending(env: &Env) -> Option<PendingUpgrade> {
     env.storage().instance().get(&DataKey::PendingUpgrade)
 }
 
-fn read_index(env: &Env) -> Vec<Address> {
-    let key = DataKey::ReporterIndex;
-    match env.storage().persistent().get::<_, Vec<Address>>(&key) {
-        Some(index) => {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-            index
-        }
-        None => Vec::new(env),
+/// Addresses the registry has entries for, in the order they were first
+/// registered. Reading an existing index extends its TTL like `get_reporter`.
+fn reporters(env: &Env) -> Vec<Address> {
+    let key = DataKey::Reporters;
+    let index = env.storage().persistent().get::<_, Vec<Address>>(&key);
+    if index.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
     }
+    index.unwrap_or_else(|| Vec::new(env))
 }
 
 /// Store the index, or remove it when the last reporter is revoked so an empty
 /// registry leaves nothing behind.
-fn write_index(env: &Env, index: &Vec<Address>) {
-    let key = DataKey::ReporterIndex;
+fn write_reporters(env: &Env, index: &Vec<Address>) {
+    let key = DataKey::Reporters;
     if index.is_empty() {
         env.storage().persistent().remove(&key);
         return;
@@ -346,19 +342,19 @@ fn write_index(env: &Env, index: &Vec<Address>) {
 
 /// Append `reporter` to the index unless it is already there.
 fn index_add(env: &Env, reporter: &Address) {
-    let mut index = read_index(env);
+    let mut index = reporters(env);
     if !index.contains(reporter) {
         index.push_back(reporter.clone());
-        write_index(env, &index);
+        write_reporters(env, &index);
     }
 }
 
 /// Remove `reporter` from the index, keeping the others in order.
 fn index_remove(env: &Env, reporter: &Address) {
-    let mut index = read_index(env);
+    let mut index = reporters(env);
     if let Some(position) = index.first_index_of(reporter) {
         index.remove(position);
-        write_index(env, &index);
+        write_reporters(env, &index);
     }
 }
 
@@ -402,29 +398,21 @@ fn require_registered(env: &Env, reporter: &Address) {
     }
 }
 
-/// Remove a reporter's registration and everything stored alongside it,
-/// emitting the same events `revoke` does. The caller checks admin auth. The
-/// reputation score and any explicit access tier are kept: they record history
-/// and a separate grant, not the registration.
+/// Remove a reporter's registration, metadata and stake, emitting the same
+/// events `revoke` does. Caller is responsible for the admin auth check.
 fn deregister_one(env: &Env, reporter: Address) {
-    let tags_key = DataKey::Tags(reporter.clone());
-    if let Some(tags) = env.storage().persistent().get::<_, Vec<Symbol>>(&tags_key) {
-        for tag in tags.iter() {
-            remove_from_category(env, &tag, &reporter);
-        }
-    }
-    for key in [
-        DataKey::Reporter(reporter.clone()),
-        DataKey::Expiry(reporter.clone()),
-        DataKey::PendingReporter(reporter.clone()),
-        DataKey::DisplayName(reporter.clone()),
-        DataKey::Metadata(reporter.clone()),
-        DataKey::MetadataHash(reporter.clone()),
-        tags_key,
-    ] {
-        env.storage().persistent().remove(&key);
-    }
-    index_remove(env, &reporter);
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Reporter(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Metadata(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::DisplayName(reporter.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::MetadataHash(reporter.clone()));
     let stake_key = DataKey::Stake(reporter.clone());
     if let Some(old_stake) = env.storage().persistent().get::<_, i128>(&stake_key) {
         env.storage().persistent().remove(&stake_key);
@@ -437,6 +425,7 @@ fn deregister_one(env: &Env, reporter: Address) {
             .publish(env);
         }
     }
+    index_remove(env, &reporter);
     bump_instance(env);
     ReporterRevoked { reporter }.publish(env);
 }
@@ -546,8 +535,6 @@ fn write_reporter(env: &Env, reporter: &Address, role: Role, name: &String) {
     env.storage()
         .persistent()
         .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-    // Indexing on every call, not only for new reporters, lets the admin add
-    // reporters registered before the index existed by re-setting them.
     index_add(env, reporter);
     ReporterSet {
         reporter: reporter.clone(),
@@ -603,39 +590,6 @@ impl ReporterRegistry {
         meets_minimum_stake(&env, &reporter)
     }
 
-    pub fn register_reporter(env: Env, reporter: Address, name: String) {
-        reporter.require_auth();
-        if name.is_empty() || name.len() > MAX_NAME_LEN {
-            panic_with_error!(&env, RegistryError::InvalidName);
-        }
-        let key = DataKey::Reporter(reporter.clone());
-        if env.storage().persistent().has(&key) {
-            panic_with_error!(&env, RegistryError::ReporterAlreadyRegistered);
-        }
-        if !meets_minimum_stake(&env, &reporter) {
-            panic_with_error!(&env, RegistryError::InsufficientStake);
-        }
-        let info = ReporterInfo {
-            role: Role::SupplyPoster,
-            name: name.clone(),
-            added_at: env.ledger().timestamp(),
-        };
-        env.storage().persistent().set(&key, &info);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-        // Indexing on every call, not only for new reporters, lets the admin
-        // add reporters registered before the index existed by re-setting them.
-        index_add(&env, &reporter);
-        bump_instance(&env);
-        ReporterSet {
-            reporter,
-            role: Role::SupplyPoster,
-            name,
-        }
-        .publish(&env);
-    }
-
     /// Add a reporter, or change an existing reporter's role and name.
     ///
     /// If `reporter` already exists, `added_at` is preserved; otherwise it is
@@ -683,7 +637,7 @@ impl ReporterRegistry {
 
     /// Create a pending reporter registration that the reporter must confirm
     /// within `confirm_window_ledgers` before becoming active.
-    pub fn propose_registration(
+    pub fn register_reporter(
         env: Env,
         reporter: Address,
         role: Role,
@@ -752,7 +706,12 @@ impl ReporterRegistry {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-        index_add(&env, &reporter);
+        // A role or name change for an existing reporter is not a new entry.
+        let mut index = reporters(&env);
+        if !index.contains(&reporter) {
+            index.push_back(reporter.clone());
+            write_reporters(&env, &index);
+        }
         bump_instance(&env);
         ReporterRegistrationConfirmed {
             reporter,
@@ -821,6 +780,21 @@ impl ReporterRegistry {
                 deregister_one(&env, reporter);
             }
         }
+    }
+
+    /// How many reporters are currently active: every indexed address whose
+    /// `Reporter(Address)` entry is still present. `revoke` drops the address
+    /// from the index in the same transaction, so the two normally agree;
+    /// checking the entry as well keeps the answer tied to the registrations
+    /// if an index entry ever outlives its reporter.
+    pub fn reporter_count(env: Env) -> u32 {
+        let mut count = 0u32;
+        for reporter in reporters(&env).iter() {
+            if env.storage().persistent().has(&DataKey::Reporter(reporter)) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Top up a registered reporter's tracked stake by `amount`.
@@ -1110,10 +1084,6 @@ impl ReporterRegistry {
         name
     }
 
-    /// Return the role of `reporter`, or `None` if not registered.
-    ///
-    /// # Arguments
-    /// * `reporter` - the address to query
     pub fn role_of(env: Env, reporter: Address) -> Option<Role> {
         Self::get_reporter(env, reporter).map(|info| info.role)
     }
@@ -1133,25 +1103,10 @@ impl ReporterRegistry {
         info
     }
 
-    /// How many reporters are currently registered: every indexed address whose
-    /// `Reporter(Address)` entry is still present. `revoke` drops the address
-    /// from the index in the same transaction, so the two normally agree;
-    /// checking the entry as well keeps the answer tied to the registrations
-    /// if an index entry ever outlives its reporter.
-    pub fn reporter_count(env: Env) -> u32 {
-        let mut count = 0u32;
-        for reporter in read_index(&env).iter() {
-            if env.storage().persistent().has(&DataKey::Reporter(reporter)) {
-                count += 1;
-            }
-        }
-        count
-    }
-
     /// Up to `min(limit, 100)` indexed reporters from position `start`, in
     /// first-indexed order. Empty when `start` is past the end.
     pub fn reporters(env: Env, start: u32, limit: u32) -> Vec<Address> {
-        let index = read_index(&env);
+        let index = reporters(&env);
         let len = index.len();
         if start >= len {
             return Vec::new(&env);
@@ -1187,25 +1142,6 @@ impl ReporterRegistry {
         .publish(&env);
     }
 
-    /// Returns `true` when `reporter` exists in the registry and either has no
-    /// expiry or its expiry has not yet been reached on the current ledger
-    /// timestamp. The expiry is compared against `env.ledger().timestamp()`
-    /// (a Unix second-resolution clock), not against `ledger().sequence()`.
-    pub fn is_reporter_active(env: Env, reporter: Address) -> bool {
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Reporter(reporter.clone()))
-        {
-            return false;
-        }
-        let key = DataKey::Expiry(reporter);
-        match env.storage().persistent().get::<_, u64>(&key) {
-            None => true,
-            Some(expires_at) => env.ledger().timestamp() < expires_at,
-        }
-    }
-
     /// The registry-level cap on how many reporters one asset may hold. The
     /// coverage ledger reads it when a reporter posts for an asset for the
     /// first time.
@@ -1225,14 +1161,25 @@ impl ReporterRegistry {
         MaxReportersSet { max }.publish(&env);
     }
 
-    /// Transfer admin rights to `new_admin`. Requires both current and new
-    /// admin to authorise.
-    ///
-    /// # Arguments
-    /// * `new_admin` - the address that will become administrator
-    ///
-    /// # Events
-    /// * [`AdminTransferred`] on success
+    /// Returns `true` when `reporter` exists in the registry and either has no
+    /// expiry or its expiry has not yet been reached on the current ledger
+    /// timestamp. The expiry is compared against `env.ledger().timestamp()`
+    /// (a Unix second-resolution clock), not against `ledger().sequence()`.
+    pub fn is_reporter_active(env: Env, reporter: Address) -> bool {
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Reporter(reporter.clone()))
+        {
+            return false;
+        }
+        let key = DataKey::Expiry(reporter);
+        match env.storage().persistent().get::<_, u64>(&key) {
+            None => true,
+            Some(expires_at) => env.ledger().timestamp() < expires_at,
+        }
+    }
+
     pub fn transfer_admin(env: Env, new_admin: Address) {
         admin(&env).require_auth();
         new_admin.require_auth();
@@ -1355,50 +1302,6 @@ impl ReporterRegistry {
         RoleAssigned { assignee, tier }.publish(&env);
     }
 
-    /// Remove the explicit access tier of `assignee`. Requires admin auth.
-    ///
-    /// If `assignee` is also a registered reporter, they revert to the implicit
-    /// `Reporter` tier returned by `access_tier`. If not registered, their tier
-    /// becomes `None`.
-    ///
-    /// This is a no-op when `assignee` has no explicit tier.
-    ///
-    /// # Arguments
-    /// * `assignee` - the address whose explicit tier is removed
-    ///
-    /// # Events
-    /// * [`RoleRevoked`] on success
-    pub fn revoke_role(env: Env, assignee: Address) {
-        admin(&env).require_auth();
-        env.storage()
-            .persistent()
-            .remove(&DataKey::AccessRole(assignee.clone()));
-        bump_instance(&env);
-        RoleRevoked { assignee }.publish(&env);
-    }
-
-    /// Return the access tier of `address`.
-    ///
-    /// An explicit tier set via `assign_role` takes precedence. If none is set,
-    /// any address registered via `set_reporter` is treated as `Reporter` tier.
-    /// Returns `None` for addresses with neither.
-    ///
-    /// # Arguments
-    /// * `address` - the address to query
-    pub fn access_tier(env: Env, address: Address) -> Option<RegistryRole> {
-        let key = DataKey::AccessRole(address.clone());
-        if let Some(tier) = env.storage().persistent().get::<_, RegistryRole>(&key) {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-            return Some(tier);
-        }
-        if env.storage().persistent().has(&DataKey::Reporter(address)) {
-            return Some(RegistryRole::Reporter);
-        }
-        None
-    }
-
     /// Set the number of distinct watchers that must dispute a report within the
     /// holding period to automatically reject it. Must be at least 1.
     pub fn set_dispute_quorum(env: Env, quorum: u32) {
@@ -1462,9 +1365,6 @@ impl ReporterRegistry {
         }
 
         env.storage().persistent().set(&key, &record);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
         bump_instance(&env);
 
         ReportDisputed {
@@ -1483,18 +1383,6 @@ impl ReporterRegistry {
         }
 
         record.status
-    }
-
-    /// Return the dispute record for `report_id`, if any.
-    pub fn get_dispute(env: Env, report_id: BytesN<32>) -> Option<DisputeRecord> {
-        let key = DataKey::Dispute(report_id);
-        let record = env.storage().persistent().get::<_, DisputeRecord>(&key);
-        if record.is_some() {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
-        }
-        record
     }
 
     /// Name the coverage-ledger contract trusted to report post/retract
@@ -1547,6 +1435,62 @@ impl ReporterRegistry {
             new_score,
         }
         .publish(&env);
+    }
+
+    /// Remove the explicit access tier of `assignee`. Requires admin auth.
+    ///
+    /// If `assignee` is also a registered reporter, they revert to the implicit
+    /// `Reporter` tier returned by `access_tier`. If not registered, their tier
+    /// becomes `None`.
+    ///
+    /// This is a no-op when `assignee` has no explicit tier.
+    ///
+    /// # Arguments
+    /// * `assignee` - the address whose explicit tier is removed
+    ///
+    /// # Events
+    /// * [`RoleRevoked`] on success
+    pub fn revoke_role(env: Env, assignee: Address) {
+        admin(&env).require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AccessRole(assignee.clone()));
+        bump_instance(&env);
+        RoleRevoked { assignee }.publish(&env);
+    }
+
+    /// Return the access tier of `address`.
+    ///
+    /// An explicit tier set via `assign_role` takes precedence. If none is set,
+    /// any address registered via `set_reporter` is treated as `Reporter` tier.
+    /// Returns `None` for addresses with neither.
+    ///
+    /// # Arguments
+    /// * `address` - the address to query
+    pub fn access_tier(env: Env, address: Address) -> Option<RegistryRole> {
+        let key = DataKey::AccessRole(address.clone());
+        if let Some(tier) = env.storage().persistent().get::<_, RegistryRole>(&key) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+            return Some(tier);
+        }
+        if env.storage().persistent().has(&DataKey::Reporter(address)) {
+            return Some(RegistryRole::Reporter);
+        }
+        None
+    }
+
+    /// Return the dispute record for `report_id`, if any.
+    pub fn get_dispute(env: Env, report_id: BytesN<32>) -> Option<DisputeRecord> {
+        let key = DataKey::Dispute(report_id);
+        let record = env.storage().persistent().get::<_, DisputeRecord>(&key);
+        if record.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        record
     }
 
     /// A reporter's reputation score, or `0` when no outcome has ever been

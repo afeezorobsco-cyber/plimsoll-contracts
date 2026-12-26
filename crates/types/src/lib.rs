@@ -2,7 +2,7 @@
 //! cross-contract calls between them.
 #![no_std]
 
-use soroban_sdk::{contractclient, contracttype, Address, Bytes, BytesN, Env, String, Symbol, Vec};
+use soroban_sdk::{contractclient, contracttype, Address, Bytes, BytesN, Env, String, Symbol};
 
 pub mod attestation;
 mod ledger_client;
@@ -48,7 +48,6 @@ pub const MAX_PLAUSIBLE_BPS: u32 = 1_000_000;
 /// it. The registry stores the setting; the coverage ledger applies it when a
 /// reporter posts a figure for an asset for the first time.
 pub const DEFAULT_MAX_REPORTERS_PER_ASSET: u32 = 20;
-
 /// What a registered address is allowed to say.
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +152,8 @@ pub struct AssetRecord {
     pub code: String,
     pub issuer: Address,
     pub listed_at: u64,
+    /// Optional display name set by the admin when listing the asset.
+    pub display_name: Option<Symbol>,
 }
 
 #[contracttype]
@@ -161,6 +162,15 @@ pub struct WithdrawalRequest {
     pub requester: Address,
     pub amount: i128,
     pub unlock_ledger: u32,
+}
+
+/// Optional display name set by the admin when listing the asset.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetMeta {
+    pub issuer: Address,
+    pub code: Symbol,
+    pub display_name: Option<Symbol>,
 }
 
 #[contracttype]
@@ -336,7 +346,6 @@ pub trait CoverageLedgerInterface {
     fn get_supply(env: Env, sac: Address) -> Option<SupplySnapshot>;
     fn coverage(env: Env, sac: Address, min_tier: Tier) -> Option<Coverage>;
     fn is_covered(env: Env, sac: Address, min_bps: u32, max_age: u64, min_tier: Tier) -> bool;
-    fn get_coverage_history(env: Env, sac: Address, limit: u32) -> Vec<CoverageSnapshot>;
     fn is_covered_at(
         env: Env,
         sac: Address,
